@@ -1,0 +1,80 @@
+name: IA2 contribution evidence
+on:
+  push:
+    branches: [evidence/ia2-native-event-identity-v2]
+permissions:
+  contents: read
+env:
+  RUSTFLAGS: -Dwarnings
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+jobs:
+  windows-native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Verify evidence-only delta
+        shell: bash
+        run: git diff --name-only HEAD^ HEAD && test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/ia2-contribution-evidence.yml'
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: "1.97.1"
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked -p xa11y-windows --all-targets
+      - run: cargo test --locked -p xa11y-windows --lib
+      - name: Owned Chromium IA2 and bindings fixture (upstream entry point)
+        timeout-minutes: 25
+        run: cargo xtask test-integ ia2
+  pre-pr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: "1.97.1"
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: xa11y/setup-a11y@v1
+        with:
+          package-groups: base gtk link
+          apt-cache-version: '3'
+          setup-display: 'false'
+          setup-atspi: 'false'
+      - run: rustup toolchain install nightly --profile minimal
+      - run: python -m pip install maturin ruff pytest pyyaml
+      - name: Full upstream pre-PR checks
+        run: cargo xtask check
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python docs/check_page_types.py && python docs/check_tables.py && python docs/check_links.py
+      - name: Install pinned Vale
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v3.9.1 --repo errata-ai/vale --pattern vale_3.9.1_Linux_64-bit.tar.gz --output "$RUNNER_TEMP/vale.tar.gz"
+          tar -xzf "$RUNNER_TEMP/vale.tar.gz" -C /usr/local/bin vale
+          vale sync
+      - run: vale README.md docs/site/src/content/docs
