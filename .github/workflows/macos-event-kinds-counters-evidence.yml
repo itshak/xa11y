@@ -1,0 +1,51 @@
+name: macOS native callback counts (fork evidence only)
+on:
+  push:
+    branches: [evidence/macos-event-kinds-counters]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+jobs:
+  counters:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: "1.97.1"
+          cache-key: "subscription-kind-native-integ"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build exact test executables and owned AccessKit fixture
+        run: |
+          set -euo pipefail
+          cargo build --workspace --features xa11y/strict-roles
+          cargo test -p xa11y --features strict-roles --test integ_test --no-run --message-format=json > "$RUNNER_TEMP/integ.json"
+          cargo test -p xa11y-macos --no-run --message-format=json > "$RUNNER_TEMP/macos.json"
+          python - <<'PY' > "$RUNNER_TEMP/test-binaries"
+          import json,os
+          for name in ('integ.json','macos.json'):
+              for line in open(os.path.join(os.environ['RUNNER_TEMP'],name)):
+                  m=json.loads(line)
+                  t=m.get('target',{})
+                  if m.get('reason') == 'compiler-artifact' and m.get('executable') and m.get('profile',{}).get('test') and t.get('name') in ('integ_test','xa11y_macos'):
+                      print(m['executable'])
+          PY
+          test "$(wc -l < "$RUNNER_TEMP/test-binaries" | tr -d ' ')" -eq 2
+          while IFS= read -r bin; do bash scripts/grant_macos_tcc.sh "$bin"; done < "$RUNNER_TEMP/test-binaries"
+      - name: Run upstream native integration harness and AX-call-count tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo xtask test-integ 2>&1 | tee "$RUNNER_TEMP/native-integ.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-integ
+          path: |
+            ${{ runner.temp }}/native-integ.log
+            ${{ runner.temp }}/test-binaries
