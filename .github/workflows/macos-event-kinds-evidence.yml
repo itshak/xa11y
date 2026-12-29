@@ -1,0 +1,345 @@
+name: macOS event kind qualification (fork evidence only)
+on:
+  push:
+    branches: [evidence/macos-event-kinds]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.1"
+          components: rustfmt, clippy
+      - run: cargo xtask check-macos-ffi
+      - run: cargo xtask check-bindings-parity
+      - run: cargo test -p xa11y-macos --lib
+  mac-native:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain: "1.97.1"
+          components: "clippy"
+          cache-key: "subscription-kind-unit"
+      - run: cargo test --locked -p xa11y-core -p xa11y-macos --lib
+      - run: cargo clippy --locked -p xa11y-macos --lib --tests -- -D warnings
+  integ:
+    name: Integ (${{ matrix.app }}) on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, app: cocoa }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: subscription-kinds-evidence
+          toolchain: "1.97.1"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: xa11y-js/package-lock.json
+
+      # ── Accessibility environment (Linux only) ─────────────────────
+      # Install the package set AND bring up Xvfb + D-Bus + AT-SPI, plus a
+      # window manager for egui (its AccessKit bridge only publishes its
+      # tree once the window is focused) and for gtk (GTK 4's X11 bounds
+      # and the EWMH window verbs are only exercised under one, issue #487).
+      # Qt also needs a window manager for the positive foreground tests:
+      # without one no frame becomes ACTIVE and foreground lookup polls until
+      # its deadline cuts a final GetState read. The daemons persist into the later
+      # harness step, and the action exports XA11Y_A11Y_READY so launch.py
+      # skips starting a second copy. Package list:
+      # xa11y/setup-a11y repo (apt-packages.txt).
+      - name: Set up accessibility environment
+        if: runner.os == 'Linux'
+        uses: xa11y/setup-a11y@v1
+        with:
+          package-groups: base gtk electron
+          apt-cache-version: "3"
+          setup-window-manager: ${{ matrix.app == 'egui' || matrix.app == 'gtk' || matrix.app == 'qt' }}
+
+      # ── Build Rust workspace (all workspace test-app binaries) ─────
+      - name: Build Rust workspace
+        run: cargo build --workspace
+
+      # ── Tauri app (not in workspace — has its own Cargo.lock) ──────
+      - name: Install Linux startup diagnostic tool
+        if: matrix.app == 'tauri' && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y strace
+
+      - name: Cache Tauri test app build
+        if: matrix.app == 'tauri'
+        uses: actions/cache@v6
+        with:
+          path: test-apps/tauri/target
+          # icons/ is in the hash because tauri-build bakes icons/icon.ico into
+          # a Windows resource, so it is a build input on that OS.
+          key: ${{ runner.os }}-tauri-app-${{ hashFiles('test-apps/tauri/Cargo.lock', 'test-apps/tauri/Cargo.toml', 'test-apps/tauri/build.rs', 'test-apps/tauri/tauri.conf.json', 'test-apps/tauri/src/**', 'test-apps/tauri/frontend/**', 'test-apps/tauri/icons/**') }}
+          restore-keys: |
+            ${{ runner.os }}-tauri-app-
+
+      - name: Build Tauri test app
+        if: matrix.app == 'tauri'
+        run: cargo build --manifest-path test-apps/tauri/Cargo.toml --locked
+
+      # ── egui app (not in workspace — heavy eframe dependency tree) ──
+      - name: Cache egui test app build
+        if: matrix.app == 'egui'
+        uses: actions/cache@v6
+        with:
+          path: test-apps/egui/target
+          key: ${{ runner.os }}-egui-app-${{ hashFiles('test-apps/egui/Cargo.toml', 'test-apps/egui/Cargo.lock', 'test-apps/egui/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-egui-app-
+
+      - name: Build egui test app
+        if: matrix.app == 'egui'
+        run: cargo build --manifest-path test-apps/egui/Cargo.toml --locked
+
+      # ── WinForms app (.NET SDK is preinstalled on windows-latest) ──
+      - name: Build WinForms test app
+        if: matrix.app == 'winforms'
+        run: dotnet build test-apps/winforms
+
+      # ── WPF app (same preinstalled .NET SDK) ──────────────────────
+      - name: Build WPF test app
+        if: matrix.app == 'wpf'
+        run: dotnet build test-apps/wpf
+
+      # ── UWP app (MSVC + Windows SDK, both preinstalled) ───────────
+      # build.ps1 compiles, packs with makeappx, and signs with a
+      # self-signed certificate it generates and then deletes the private
+      # key of. install.ps1 trusts the public half in
+      # LocalMachine\TrustedPeople (the runner account is an administrator)
+      # and sideloads the package with Add-AppxPackage; sideloading is
+      # enabled by default on Windows Server 2022 and later. The harness
+      # launches the app by AUMID through test-apps/uwp/launch.ps1.
+      # Windows PowerShell rather than pwsh: the Appx cmdlets are a Windows
+      # PowerShell module, and pwsh 7 only reaches them through implicit
+      # remoting on some images.
+      - name: Build and install UWP test app
+        if: matrix.app == 'uwp'
+        shell: powershell
+        run: |
+          test-apps/uwp/build.ps1
+          test-apps/uwp/install.ps1
+
+      - name: Inspect native UWP TextBox Raw View (#606)
+        if: matrix.app == 'uwp'
+        shell: powershell
+        run: test-apps/uwp/inspect-textbox.ps1
+
+      # ── Electron node_modules ──────────────────────────────────────
+      - name: Cache Electron node_modules
+        if: matrix.app == 'electron'
+        uses: actions/cache@v6
+        with:
+          path: test-apps/electron/node_modules
+          key: ${{ runner.os }}-electron-app-${{ hashFiles('test-apps/electron/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-app-
+
+      - name: Install Electron node_modules
+        if: matrix.app == 'electron'
+        working-directory: test-apps/electron
+        run: npm install
+
+      # ── Build xa11y-python in a venv ──────────────────────────────
+      - name: Create virtualenv and install Python tools
+        if: runner.os != 'Windows'
+        run: |
+          python -m venv .venv-integ
+          .venv-integ/bin/pip install maturin
+          .venv-integ/bin/pip install -r tests/requirements.txt
+
+      - name: Create virtualenv and install Python tools (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python -m venv .venv-integ
+          .venv-integ/Scripts/pip.exe install maturin
+          .venv-integ/Scripts/pip.exe install -r tests/requirements.txt
+
+      - name: Build & install xa11y Python bindings
+        if: runner.os != 'Windows'
+        working-directory: xa11y-python
+        run: ../.venv-integ/bin/pip install -e .
+
+      # The python and cli suites get their app fixtures from pytest-xa11y.
+      - name: Install pytest-xa11y
+        if: runner.os != 'Windows'
+        run: .venv-integ/bin/pip install -e pytest-xa11y
+
+      - name: Build & install xa11y Python bindings (Windows)
+        if: runner.os == 'Windows'
+        working-directory: xa11y-python
+        shell: bash
+        run: ../.venv-integ/Scripts/pip.exe install -e .
+
+      - name: Install pytest-xa11y (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: .venv-integ/Scripts/pip.exe install -e pytest-xa11y
+
+      # ── Build xa11y-js ─────────────────────────────────────────────
+      - name: Cache xa11y-js node_modules and native target
+        uses: actions/cache@v6
+        with:
+          path: |
+            xa11y-js/node_modules
+            xa11y-js/target
+          key: ${{ runner.os }}-xa11y-js-${{ hashFiles('xa11y-js/package-lock.json', 'xa11y-js/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-xa11y-js-
+
+      - name: Install xa11y-js dependencies and build
+        working-directory: xa11y-js
+        run: npm install && npm run build:debug
+
+      # ── App-specific Python requirements ──────────────────────────
+      - name: Install Qt Python requirements
+        if: matrix.app == 'qt' && runner.os != 'Windows'
+        run: .venv-integ/bin/pip install -r test-apps/qt/requirements.txt
+
+      - name: Install Qt Python requirements (Windows)
+        if: matrix.app == 'qt' && runner.os == 'Windows'
+        shell: bash
+        run: .venv-integ/Scripts/pip.exe install -r test-apps/qt/requirements.txt
+
+      - name: Install GTK Python requirements
+        if: matrix.app == 'gtk'
+        run: .venv-integ/bin/pip install -r test-apps/gtk/requirements.txt
+
+      # ── Grant TCC on macOS ─────────────────────────────────────────
+      # The grant must target the *resolved* interpreter (TCC matches the real
+      # on-disk binary, not the venv symlink), so compute it first.
+      #
+      # The grant runs through scripts/grant_macos_tcc.sh, not setup-a11y's
+      # macos-tcc-client input: tccd holds TCC.db open, and the action's
+      # one-shot sqlite write intermittently failed with "database is locked
+      # (5)". The script waits on the lock (sqlite busy timeout), retries a
+      # bounded number of times, reads the row back, and fails the step if
+      # the grant still did not land.
+      - name: Resolve venv python for TCC grant
+        if: runner.os == 'macOS'
+        run: echo "TCC_CLIENT=$(.venv-integ/bin/python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+
+      - name: Grant accessibility TCC permission
+        if: runner.os == 'macOS'
+        run: bash scripts/grant_macos_tcc.sh "$TCC_CLIENT"
+
+      # Front-most focus on macOS is claimed at app-launch time, not here: the
+      # harness actively activates the test app and polls until it is verified
+      # frontmost (pytest_xa11y.ensure_macos_frontmost), replacing the old
+      # hardcoded `killall` list of focus-stealing onboarding processes. That
+      # name-based approach rotted whenever GitHub rolled a new runner image
+      # with a different offender (issue #230); the active-claim approach is
+      # runner-image-agnostic and names whatever grabbed focus on failure.
+
+      # ── Cache Cocoa test app binary ────────────────────────────────
+      - name: Cache Cocoa test app binary
+        if: matrix.app == 'cocoa'
+        uses: actions/cache@v6
+        with:
+          path: test-apps/cocoa/xa11y-cocoa-test-app
+          key: ${{ runner.os }}-cocoa-app-${{ hashFiles('test-apps/cocoa/main.swift', 'test-apps/cocoa/Makefile') }}
+
+      # ── Build Cocoa test app (Swift, macOS-only) ───────────────────
+      # The Cocoa app is NOT part of the Cargo workspace, so the "Build Rust
+      # workspace" step above doesn't produce it, and launch.py — unlike
+      # run_app_suite.sh — never builds it. Without this step the binary only
+      # ever exists when restored from the cache above, so the first time that
+      # entry is evicted the harness has nothing to launch and the job dies.
+      # Build only on a cache miss (mirrors the `[ ! -f ... ]` guard in
+      # scripts/run_app_suite.sh) so a cache hit short-circuits the swiftc run,
+      # and so the post-job cache save always has a binary to store.
+      - name: Build Cocoa test app
+        if: matrix.app == 'cocoa'
+        run: |
+          if [ ! -f test-apps/cocoa/xa11y-cocoa-test-app ]; then
+            make -C test-apps/cocoa build
+          fi
+
+      # test_cocoa_wheel_inverter.py runs this wheel inverter; its event tap needs Accessibility.
+      - name: Build the fixture wheel inverter and grant it Accessibility
+        if: matrix.app == 'cocoa'
+        run: |
+          make -C test-apps/inverter build
+          bash scripts/grant_macos_tcc.sh "$PWD/test-apps/inverter/xa11y-inverter"
+
+      # test_cocoa_event_taps.py runs this filtering event tap; a tap needs Accessibility.
+      - name: Build the fixture event tap and grant it Accessibility
+        if: matrix.app == 'cocoa'
+        run: |
+          make -C test-apps/taps build
+          bash scripts/grant_macos_tcc.sh "$PWD/test-apps/taps/xa11y-taps"
+
+      - name: Check repeated Linux Tauri startup (#638)
+        if: matrix.app == 'tauri' && runner.os == 'Linux'
+        timeout-minutes: 6
+        run: |
+          .venv-integ/bin/python -u - <<'PY'
+          from tests.harness.launch import _kill_app, _launch_app
+          # Fail on the first bad startup; never retry a failed discovery.
+          for attempt in range(10):
+              print(f"Fresh Tauri startup {attempt + 1}/10", flush=True)
+              process, _, _ = _launch_app("tauri")
+              _kill_app(process)
+          PY
+
+      # ── Run harness ───────────────────────────────────────────────
+      # On Linux, DISPLAY / D-Bus / AT-SPI (+ the egui/gtk window manager) were
+      # already brought up by the setup-a11y step above, and XA11Y_A11Y_READY
+      # tells launch.py not to start a second AT-SPI stack.
+      #
+      # XA11Y_REQUIRE_ALL_CLI makes tests/suites/cli/test_mcp.py fail when any
+      # of the three CLI launchers (the Rust binary, the Python console
+      # script, the Node bin) is missing. Without it the suite would narrow
+      # itself to whatever happened to be built, and a cell that exercised one
+      # launcher would look exactly like one that exercised three.
+      #
+      # XA11Y_REQUIRE_FRONTMOST (tests/strict_frontmost.py) makes an
+      # @pytest.mark.xa11y_frontmost test whose frontmost claim fails FAIL
+      # instead of skip, so a cell cannot quietly stop running them. Off macOS
+      # the claim itself always succeeds; the one way it fails there is an app
+      # that reports no pid, and failing on that is intended too.
+      - name: Run integration harness (Linux)
+        if: runner.os == 'Linux'
+        env:
+          XA11Y_REQUIRE_ALL_CLI: "1"
+          XA11Y_REQUIRE_FRONTMOST: "1"
+        run: .venv-integ/bin/python tests/harness/launch.py ${{ matrix.app }} python js cli js-window python-window
+
+      - name: Run integration harness (macOS)
+        if: runner.os == 'macOS'
+        env:
+          XA11Y_REQUIRE_ALL_CLI: "1"
+          XA11Y_REQUIRE_FRONTMOST: "1"
+        run: .venv-integ/bin/python tests/harness/launch.py ${{ matrix.app }} python js cli js-window python-window
+
+      - name: Run integration harness (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          XA11Y_REQUIRE_ALL_CLI: "1"
+          XA11Y_REQUIRE_FRONTMOST: "1"
+        run: .venv-integ/Scripts/python.exe tests/harness/launch.py ${{ matrix.app }} python js cli js-window python-window
